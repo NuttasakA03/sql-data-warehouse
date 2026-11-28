@@ -4,6 +4,7 @@ from sqlalchemy import create_engine, text
 from pathlib import Path
 import logging
 import time
+from datetime import datetime
 
 # Setup Logger
 logger = logging.getLogger(__name__)
@@ -29,9 +30,11 @@ def main():
     #Connect to Database
     obdc = (
         "DRIVER={ODBC DRIVER 17 for SQL Server};"
-        "SERVER=localhost\\SQLEXPRESS;"
+        "SERVER=localhost,1433;"
         "DATABASE=DataWareHouse;"
-        "Trusted_Connection=yes;"
+        "UID=sa;"
+        "PWD=YourStrong!Pass1;"
+        "TrustServerCertificate=yes;"
     )
 
     engine = create_engine(
@@ -40,67 +43,62 @@ def main():
 
     # Prepare Files Ptry:
     data_dir = Path(__file__).resolve().parents[3]/"datasets"
-    files = {
-        "crm_cust_info": "source_crm/cust_info.csv",
-        "crm_prd_info": "source_crm/prd_info.csv",
-        "crm_sales_details": "source_crm/sales_details.csv",
-        "erp_cust_az12": "source_erp/CUST_AZ12.csv",
-        "erp_loc_a101": "source_erp/LOC_A101.csv",
-        "erp_px_cat_g1v2": "source_erp/PX_CAT_G1V2.csv"
-    }
+    last_load = datetime.now()
 
-    logger.info(
-        "\nBronze Load started database = %s files = %d \n",
-        "DataWareHouse",
-        len(files)
-    )
+    with engine.begin() as conn:
+        file_list = conn.execute(
+            text("SELECT source_file FROM etl.load_log")
+        ).scalars().all()
+        for file in sorted(data_dir.rglob('*.csv')):
+            short_path = Path('datasets') / file.relative_to(data_dir)
+            # add table name from file name
+            table_name = file.stem.lower()
+            # get a parent folder 
+            parent_folder = file.parent.name.lower()
+            source = parent_folder.removeprefix('source_')
+            # add a full table name
+            name = f'{source}_{table_name}'
+            
+            print(f'{short_path} -> source = {source}, table = {table_name}')
+            
+            if str(short_path) in file_list:
+                print (f'Already load {short_path} in table')
+            else:
+                df = pd.read_csv(file, sep = ',')
+                print('-' * 60)
+                print(f'Loading {short_path} into bronze.{source}{table_name}')
+            
+                # add last_load and source file to df
+                df['load_date'] = last_load
+                df['source_file'] = source
 
-    logger.info("=" * 60)
-
-    # Start load files into database
-    failed = 0
-    for table, path in files.items():
-        csv_path = data_dir / path
-        started = time.perf_counter()
-        logger.info("\nLoading bronze.%s from %s \n", table, csv_path.name)
-        try:
-            df = pd.read_csv(csv_path)
-            if df.empty:
-                logger.warning(
-                    "\nEmpty file %s. bronze.%s will be trucated \n",
-                    csv_path.name,
-                    table
+                df.to_sql(
+                    name = name,
+                    schema = 'bronze',
+                    con = engine,
+                    if_exists = 'append',
+                    index = False,
                 )
-            with engine.begin() as conn:
-                conn.execute(text(f"TRUNCATE TABLE bronze.{table}"))
-            df.to_sql(
-                table,
-                schema = "bronze",
-                con = engine,
-                if_exists = 'append',
-                index = False
-            )
-        except Exception:
-            failed += 1
-            logger.exception(
-                "\nFailed loading bronze.%s from %s. \nthat table may be empty \n",
-                table,
-                csv_path
-            )
-            raise
-        eclapsed = time.perf_counter() - started
-        logger.info(
-            "\nLoaded bronze.%s \nrows = %d cols = %d file = %s \nsecond = %.2f \n",
-            table,
-            len(df),
-            df.shape[1],
-            csv_path.name,
-            eclapsed
-        )
-        logger.info("=" * 60)
-    
-    logger.info("\nBronze load finished \nfailed = %d", failed)
 
+                conn.execute(
+                    text('''
+                        INSERT INTO etl.load_log (source_file)
+                        VALUES (:file_path)
+                    '''),
+                    {
+                        'file_path': str(short_path)
+                    }
+                )
+
+                row_count = conn.execute(
+                    text(f'''
+                        SELECT COUNT(*) FROM bronze.{source}_{table_name}
+                        WHERE load_date = :load_date
+                    '''),
+                    {'load_date': last_load},
+                ).scalar()
+            
+                print(f'{table_name} | append: {row_count} Rows')
 
 if __name__ == "__main__":
     main()

@@ -56,7 +56,7 @@ CREATE TABLE bronze.crm_sales_details (
 	sls_sales FLOAT,
 	sls_quantity INT,
 	sls_price FLOAT,
-	load_date DATETTIME2 DEFAULT SYSDATETIME(),
+	load_date DATETIME2 DEFAULT SYSDATETIME(),
 	source_file NVARCHAR(200) NULL
 )
 GO
