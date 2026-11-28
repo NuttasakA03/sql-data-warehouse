@@ -5,6 +5,12 @@ from pathlib import Path
 import logging
 import time
 from datetime import datetime
+import os
+from dotenv import load_dotenv
+
+#load .env
+load_dotenv()
+pwd = os.getenv("MSSQL_SA_PASSWORD")
 
 # Setup Logger
 logger = logging.getLogger(__name__)
@@ -33,7 +39,7 @@ def main():
         "SERVER=localhost,1433;"
         "DATABASE=DataWareHouse;"
         "UID=sa;"
-        "PWD=YourStrong!Pass1;"
+        f"PWD={pwd}"
         "TrustServerCertificate=yes;"
     )
 
@@ -58,9 +64,9 @@ def main():
             source = parent_folder.removeprefix('source_')
             # add a full table name
             name = f'{source}_{table_name}'
-            
+
             print(f'{short_path} -> source = {source}, table = {table_name}')
-            
+
             if str(short_path) in file_list:
                 print (f'Already load {short_path} in table')
             else:
@@ -75,7 +81,7 @@ def main():
                 df.to_sql(
                     name = name,
                     schema = 'bronze',
-                    con = engine,
+                    con = conn,
                     if_exists = 'append',
                     index = False,
                 )
