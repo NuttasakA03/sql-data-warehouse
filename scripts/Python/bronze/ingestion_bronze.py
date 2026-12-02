@@ -39,7 +39,7 @@ def main():
         "SERVER=localhost,1433;"
         "DATABASE=DataWareHouse;"
         "UID=sa;"
-        f"PWD={pwd}"
+        f"PWD={pwd};"
         "TrustServerCertificate=yes;"
     )
 
@@ -51,33 +51,35 @@ def main():
     data_dir = Path(__file__).resolve().parents[3]/"datasets"
     last_load = datetime.now()
 
-    with engine.begin() as conn:
+    with engine.connect() as conn:
         file_list = conn.execute(
             text("SELECT source_file FROM etl.load_log")
         ).scalars().all()
-        for file in sorted(data_dir.rglob('*.csv')):
-            short_path = Path('datasets') / file.relative_to(data_dir)
-            # add table name from file name
-            table_name = file.stem.lower()
-            # get a parent folder 
-            parent_folder = file.parent.name.lower()
-            source = parent_folder.removeprefix('source_')
-            # add a full table name
-            name = f'{source}_{table_name}'
+    for file in sorted(data_dir.rglob('*.csv')):
+        short_path = Path('datasets') / file.relative_to(data_dir)
+        source_path = short_path.as_posix()
+        # add table name from file name
+        table_name = file.stem.lower()
+        # get a parent folder 
+        parent_folder = file.parent.name.lower()
+        source = parent_folder.removeprefix('source_')
+        # add a full table name
+        name = f'{source}_{table_name}'
 
-            print(f'{short_path} -> source = {source}, table = {table_name}')
+        print(f'{short_path} -> source = {source}, table = {table_name}')
 
-            if str(short_path) in file_list:
-                print (f'Already load {short_path} in table')
-            else:
-                df = pd.read_csv(file, sep = ',')
-                print('-' * 60)
-                print(f'Loading {short_path} into bronze.{source}{table_name}')
-            
-                # add last_load and source file to df
-                df['load_date'] = last_load
-                df['source_file'] = source
+        if source_path in file_list:
+            print (f'Already load {short_path} in table')
+        else:
+            df = pd.read_csv(file, sep = ',')
+            print('-' * 60)
+            print(f'Loading {short_path} into bronze.{source}{table_name}')
+        
+            # add last_load and source file to df
+            df['load_date'] = last_load
+            df['source_file'] = source_path
 
+            with engine.begin() as conn:
                 df.to_sql(
                     name = name,
                     schema = 'bronze',
@@ -92,7 +94,7 @@ def main():
                         VALUES (:file_path)
                     '''),
                     {
-                        'file_path': str(short_path)
+                        'file_path': source_path
                     }
                 )
 
@@ -104,7 +106,7 @@ def main():
                     {'load_date': last_load},
                 ).scalar()
             
-                print(f'{table_name} | append: {row_count} Rows')
+            print(f'{table_name} | append: {row_count} Rows')
 
 if __name__ == "__main__":
     main()

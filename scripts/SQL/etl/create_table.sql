@@ -15,7 +15,7 @@ CREATE TABLE etl.dq_results (
   silver_inserted BIGINT,
   quarantine_rows BIGINT,
   duplicates_dropped BIGINT,
-  status NVARCHAR(10),
-  unchange_skipped BIGINT
+  unchanged_skip BIGINT,
+  status NVARCHAR(10)
 )
 GO

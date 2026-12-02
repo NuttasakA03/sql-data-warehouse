@@ -42,3 +42,6 @@ GO
 
 CREATE SCHEMA etl
 GO
+
+CREATE SCHEMA quarantine
+GO

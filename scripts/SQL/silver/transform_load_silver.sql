@@ -6,7 +6,7 @@ Scripts purpose:
 	this script going to create store procedures to transform data from bronze layer to silver layer.
 	If data exists, It will deleted and reloaded. The script loaded data from bronze layer in each six tables we had created
 Usage Example:
-	EXEC silver.transform_load_silver
+	EXEC silver.load_silver
 WARNING: 
 	This script will deleted all data in tables.
 	Make sure you have backups before running this script
@@ -15,243 +15,288 @@ WARNING:
 -- Create or Alter store procedures
 CREATE OR ALTER PROCEDURE silver.load_silver AS
 BEGIN
-	DECLARE @start_time DATETIME, @end_time DATETIME, @whole_start_time DATETIME, @whole_end_time DATETIME
+	DECLARE @start_time DATETIME, @end_time DATETIME, @whole_start_time DATETIME, @whole_end_time DATETIME, @last_load DATETIME
+    DECLARE @silver_inserted BIGINT, @bronze_row BIGINT, @quarantine_row BIGINT, @dupplicate_dropped BIGINT, @unchange_skipped BIGINT, @changed_row BIGINT
+
 	BEGIN TRY
-		PRINT '===================='
-		PRINT 'Loading Silver Layer'
-		PRINT '===================='
-	
-		PRINT '------------------'
-		PRINT 'Loading CRM Tables'
-		PRINT '------------------'
+        BEGIN TRANSACTION
+            PRINT '===================='
+            PRINT 'Loading Silver Layer'
+            PRINT '===================='
+        
+            PRINT '------------------'
+            PRINT 'Loading CRM Tables'
+            PRINT '------------------'
 
-		-- Transform and load bronze.crm_cust_info to silver.crm_cust_info
-		SET @start_time = GETDATE()
-		SET @whole_start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.crm_cust_info'
-		TRUNCATE TABLE silver.crm_cust_info
+            PRINT 'crm_cust_info'
+            
+            SET @start_time = GETDATE()
+            SET @whole_start_time = GETDATE() 
+            SET @last_load = COALESCE((SELECT last_load FROM etl.watermark WHERE table_name = 'crm_cust_info'), '1900-01-01')
+            SET @bronze_row = (SELECT COUNT(*) FROM bronze.crm_cust_info WHERE load_date > @last_load)
 
-		PRINT '>> Inserting Data Into Table: silver.crm_cust_info';
-		;WITH sub1 AS (
-			SELECT
-				*,
-				RANK() OVER(PARTITION BY cst_id ORDER BY cst_create_date DESC) flag_last
-			FROM bronze.crm_cust_info
-			WHERE cst_id IS NOT NULL
-		)
+            DROP TABLE IF EXISTS #sub1
 
-		INSERT INTO silver.crm_cust_info (
-			cst_id,
-			cst_key,
-			cst_firstname,
-			cst_lastname,
-			cst_marital_status,
-			cst_gndr,
-			cst_create_date
-		)
-		SELECT
-			cst_id,
-			cst_key,
-			TRIM(cst_firstname) cst_firstname,
-			TRIM(cst_lastname) cst_lastname,
-			CASE 
-				WHEN UPPER(cst_marital_status) = 'S' THEN 'Single' 
-				WHEN UPPER(cst_marital_status) = 'M' THEN 'Married' 
-				ELSE 'n/a'
-			END cst_marital_status,
-			CASE 
-				WHEN UPPER(cst_gndr) = 'F' THEN 'Female' 
-				WHEN UPPER(cst_gndr) = 'M' THEN 'Male' 
-				ELSE 'n/a'
-			END cst_gndr,
-			cst_create_date
-		FROM sub1
-		WHERE flag_last = 1
-	
-		SET @end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
+            -- Start Cleaning Data and Add a rank for it 
+            SELECT 
+              cst_id, cst_key, TRIM(cst_firstname) AS cst_firstname, TRIM(cst_lastname) AS cst_lastname, 
+              CASE 
+                WHEN TRIM(UPPER(cst_marital_status)) = 'S' THEN 'Single'
+                WHEN TRIM(UPPER(cst_marital_status)) = 'M' THEN 'Married'
+                ELSE 'n/a'
+              END AS cst_marital_status,
+              CASE 
+                WHEN TRIM(UPPER(cst_gndr)) = 'F' THEN 'Female'
+                WHEN TRIM(UPPER(cst_gndr)) = 'M' THEN 'Male'
+                ELSE 'n/a'
+              END AS cst_gndr,
+              cst_create_date, load_date,
+              ROW_NUMBER() OVER(PARTITION BY cst_key ORDER BY load_date DESC) AS rn
+            INTO #sub1 
+            FROM bronze.crm_cust_info
+            WHERE load_date > @last_load 
+            
+            PRINT '------------------------------------------------'
+            PRINT 'Start change is_current and valid_to to old data'
+            PRINT '------------------------------------------------'
 
-		-- Transform and load bronze.crm_prd_info to silver.crm_prd_info
-		SET @start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.crm_prd_info'
-		TRUNCATE TABLE silver.crm_prd_info
+            -- count unchange_row
+            SET @unchange_skipped = (
+                SELECT 
+                    COUNT(*)
+                FROM #sub1 AS s
+                JOIN silver.crm_cust_info AS t
+                    ON t.cst_key = s.cst_key 
+                    AND t.is_current = 1
+                WHERE s.rn = 1 AND s.cst_id IS NOT NULL
+                    AND NOT EXISTS (SELECT s.cst_firstname, s.cst_lastname, s.cst_marital_status, s.cst_gndr
+                                  EXCEPT
+                                  SELECT t.cst_firstname, t.cst_lastname, t.cst_marital_status, t.cst_gndr)
+            )
 
-		PRINT '>> Inserting Data Into Table: silver.crm_prd_info'
-		INSERT INTO silver.crm_prd_info (
-			prd_id,
-			cat_id,
-			prd_key,
-			prd_nm,
-			prd_cost,
-			prd_line,
-			prd_start_dt,
-			prd_end_dt
-		)
+            -- Add a valid_to and change a is_current for old data
+            MERGE INTO silver.crm_cust_info AS t
+            USING (SELECT * FROM #sub1 WHERE rn = 1 AND cst_id IS NOT NULL AND cst_key IS NOT NULL) AS s
+              ON t.cst_key = s.cst_key
+            WHEN MATCHED AND t.is_current = 1
+              AND EXISTS (
+                    SELECT s.cst_firstname, s.cst_lastname, s.cst_marital_status, s.cst_gndr
+                    EXCEPT
+                    SELECT t.cst_firstname, t.cst_lastname, t.cst_marital_status, t.cst_gndr)
+            THEN UPDATE SET
+              t.is_current = 0,
+              t.valid_to = DATEADD(SECOND, -1, s.load_date);
 
-		SELECT
-			prd_id,
-			REPLACE(SUBSTRING(prd_key, 1, 5), '-', '_') cat_id,
-			SUBSTRING(prd_key, 7, LEN(prd_key)) prd_key,
-			prd_nm,
-			COALESCE(prd_cost, 0) prd_cost,
-			CASE UPPER(prd_line)
-				WHEN 'M' THEN 'Mountain'
-				WHEN 'R' THEN 'Road'
-				WHEN 'S' THEN 'Other Sales'
-				WHEN 'T' THEN 'Touring'
-				ELSE 'n/a'
-			END prd_line,
-			CAST(prd_start_dt AS DATE) prd_start_dt,
-			CAST(
-				LEAD(prd_start_dt) OVER(PARTITION BY prd_key ORDER BY prd_start_dt) - 1 AS DATE	
-			) prd_end_dt
-		FROM bronze.crm_prd_info
+            SET @changed_row = @@ROWCOUNT
+            PRINT CONCAT('Changed: ', @changed_row, ' Rows')
 
-		SET @end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
-		
+            PRINT '-----------------------------------------------'
+            PRINT 'Start insert new data into silver.crm_cust_info'
+            PRINT '-----------------------------------------------'
 
-		-- Transform and load bronze.crm_sales_details to silver.crm_sales_details
-		SET @start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.crm_sales_details'
-		TRUNCATE TABLE silver.crm_sales_details
+            -- Start insert data into silver layer base on rn = 1
+            INSERT INTO silver.crm_cust_info (
+              cst_id, cst_key, cst_firstname, cst_lastname, cst_marital_status, cst_gndr, cst_create_date, valid_from, valid_to, is_current
+            )
+            SELECT s.cst_id, s.cst_key, s.cst_firstname, s.cst_lastname, s.cst_marital_status, s.cst_gndr, s.cst_create_date, s.load_date, NULL, 1
+            FROM #sub1 AS s
+            LEFT JOIN silver.crm_cust_info AS t
+              ON t.cst_key = s.cst_key AND t.is_current = 1
+            WHERE t.cst_key IS NULL AND s.rn = 1 AND s.cst_id IS NOT NULL AND s.cst_key IS NOT NULL
 
-		PRINT '>> Inserting Data Into Table: silver.crm_sales_details'
-		INSERT INTO silver.crm_sales_details (
-			sls_ord_number,
-			sls_prd_key,
-			sls_cust_id,
-			sls_order_dt,
-			sls_ship_dt,
-			sls_due_dt,
-			sls_sales,
-			sls_quantity,
-			sls_price
-		)
+            SET @silver_inserted = @@ROWCOUNT
+            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #sub1 WHERE rn != 1 AND cst_key IS NOT NULL AND cst_id IS NOT NULL)
+            SET @quarantine_row = (SELECT COUNT(*) FROM #sub1 WHERE cst_id IS NULL OR cst_key IS NULL)
 
-		SELECT
-			sls_ord_num,
-			sls_prd_key,
-			sls_cust_id,
-			CASE
-				WHEN sls_order_dt = 0 OR LEN(sls_order_dt) != 8 THEN NULL
-				ELSE CAST(
-						CAST(sls_order_dt AS VARCHAR) AS DATE
-					)
-			END sls_order_dt,
-			CASE
-				WHEN sls_ship_dt = 0 OR LEN(sls_ship_dt) != 8 THEN NULL
-				ELSE CAST(
-						CAST(sls_ship_dt AS VARCHAR) AS DATE
-					)
-			END sls_ship_dt,
-			CASE
-				WHEN sls_due_dt = 0 OR LEN(sls_due_dt) != 8 THEN NULL
-				ELSE CAST(
-						CAST(sls_due_dt AS VARCHAR) AS DATE
-					)
-			END sls_due_dt,
-			CASE WHEN sls_sales IS NULL OR sls_sales <= 0 OR sls_sales != sls_quantity * ABS(sls_price) 
-					THEN sls_quantity * ABS(sls_price)
-				ELSE sls_sales
-			END sls_sales,
-			sls_quantity,
-			CASE WHEN sls_price IS NULL OR sls_price <= 0 
-					THEN sls_sales/ NULLIF(sls_quantity, 0)
-				ELSE sls_price
-			END sls_price
-		FROM bronze.crm_sales_details
+            PRINT CONCAT('Inserted: ', @silver_inserted, ' Rows')
+            PRINT CONCAT(@bronze_row, ' = ', @silver_inserted + @dupplicate_dropped + @quarantine_row + @unchange_skipped)
 
-		SET @end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
+            -- Update watermark so next times it don't inserted data that it already have
+            UPDATE etl.watermark SET
+                last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+            WHERE table_name = 'crm_cust_info'
 
-		PRINT '------------------'
-		PRINT 'Loading ERP Tables'
-		PRINT '------------------'
+            -- Insert a result check into dq_results which bronze_row should = to += all_rows except bronze 
+            INSERT INTO etl.dq_results (table_name, bronze_row, silver_inserted, quarantine_rows, dupplicates_dropped, unchanged_skip, status)
+            VALUES (
+                'crm_cust_info',
+                @bronze_row, 
+                @silver_inserted, 
+                @quarantine_row, 
+                @dupplicate_dropped, 
+                @unchange_skipped, 
+                CASE WHEN @bronze_row = @silver_inserted + @quarantine_row + @dupplicate_dropped + @unchange_skipped THEN 'Pass' ELSE 'Fail' END
+            )
 
-		-- Transform and load bronze.erp_cust_az12 to silver.erp_cust_az12
-		SET @start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.erp_cust_az12'
-		TRUNCATE TABLE silver.erp_cust_az12
+            -- Add quarantine_row to quarantine table with reason why it fail
+            INSERT INTO quarantine.crm_cust_info (
+                cst_id, cst_key, cst_firstname, cst_lastname, cst_marital_status,
+                cst_gndr, cst_create_date, load_date, source_file, dq_reason
+            )
+            SELECT 
+                *, 
+                CASE 
+                    WHEN cst_id IS NULL THEN 'cst_id is null'
+                    WHEN cst_key IS NULL THEN 'cst_key is null'
+                END AS dq_reason
+            FROM bronze.crm_cust_info
+            WHERE (cst_id IS NULL OR cst_key IS NULL)
+                AND load_date > @last_load
 
-		PRINT '>> Inserting Data Into Table: silver.erp_cust_az12'
-		INSERT INTO silver.erp_cust_az12 (
-			cid, bdate, gndr
-		)
+            SET @end_time = GETDATE()
 
-		SELECT
-			CASE WHEN cid LIKE 'NAS%' THEN SUBSTRING(cid, 4, LEN(cid)) ELSE cid END cid,
-			CASE WHEN bdate > GETDATE() THEN NULL ELSE bdate END bdate,
-			CASE 
-				WHEN UPPER(TRIM(gen)) IN ('F', 'Female') THEN 'Female'
-				WHEN UPPER(TRIM(gen)) IN ('M', 'Male') THEN 'Male'
-				ELSE 'n/a'
-			END gndr
-		FROM bronze.erp_cust_az12
+            PRINT CONCAT('Use: ', DATEDIFF(SECOND, @start_time, @end_time) , ' Seconds')
+        COMMIT TRANSACTION
 
-		SET @end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
+        -- Start doing crm_prd_info
+        BEGIN TRANSACTION
+            PRINT '------------'
+            PRINT 'crm_prd_info'
 
-		-- Transform and load bronze.erp_loc_a101 to silver.erp_loc_a101
-		SET @start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.erp_loc_a101'
-		TRUNCATE TABLE silver.erp_loc_a101
+            -- Set variable
+            SET @last_load = COALESCE((SELECT MAX(load_date) FROM etl.watermark WHERE table_name = 'crm_prd_info'), '1900-01-01')
+            SET @start_time = GETDATE()
+            SET @bronze_row = (SELECT COUNT(*) FROM bronze.crm_prd_info WHERE load_date > @last_load)
 
-		PRINT '>> Inserting Data Into Table: silver.erp_loc_a101'
-		INSERT INTO silver.erp_loc_a101 (cid, cntry)
+            DROP TABLE IF EXISTS #sub1
+            
+            -- Start cleaning data 
+            SELECT
+                prd_id,
+                REPLACE(SUBSTRING(prd_key, 1, 5), '-', '_') AS cat_id,
+                SUBSTRING(prd_key, 7, LEN(prd_key)) AS prd_key,
+                prd_nm,
+                COALESCE(prd_cost, 0) AS prd_cost,
+                CASE TRIM(UPPER(prd_line))
+                    WHEN 'M' THEN 'Mountain'
+                    WHEN 'R' THEN 'Road'
+                    WHEN 'S' THEN 'Other Sales'
+                    WHEN 'T' THEN 'Touring'
+                END AS prd_line,
+                CAST(prd_start_dt AS DATE) AS prd_start_dt,
+                ROW_NUMBER() OVER(PARTITION BY prd_id ORDER BY load_date) AS rn
+            INTO #sub1
+            FROM bronze.crm_prd_info
+            WHERE load_date > @last_load
+            
+            PRINT '------------------------------------------------'
+            PRINT 'Start change is_current and valid_to to old data'
+            PRINT '------------------------------------------------'
 
-		SELECT
-			REPLACE(cid, '-', '') cid,
-			CASE 
-				WHEN TRIM(cntry) IN ('USA', 'US', 'United States') THEN 'United States'
-				WHEN TRIM(cntry) IN ('DE', 'Germany') THEN 'Germany'
-				WHEN TRIM(cntry) IN (NULL, '') THEN 'n/a'
-				ELSE cntry
-			END cntry
-		FROM bronze.erp_loc_a101
+            -- Count unchange_row
+            SET @unchange_skipped = (
+                SELECT 
+                    COUNT(*)
+                FROM #sub1 AS s
+                JOIN silver.crm_prd_info AS t
+                    ON t.prd_key = s.prd_key 
+                    AND t.is_current = 1
+                WHERE s.rn = 1 AND s.prd_id IS NOT NULL
+                    AND NOT EXISTS (SELECT s.prd_nm, s.prd_cost, s.prd_line, s.prd_start_dt
+                                  EXCEPT
+                                  SELECT t.prd_nm, t.prd_cost, t.prd_line, t.prd_start_st)
+            )
 
-		SET @end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
+            -- Start change is_current and add valid_to to old data
+            MERGE INTO silver.crm_prd_info AS t
+            USING (SELECT * FROM #sub1 WHERE prd_id IS NOT NULL AND prd_key IS NOT NULL AND rn = 1) AS s
+                ON s.prd_key = t.prd_key
+            WHEN MATCHED AND t.is_current = 1
+                AND EXISTS (SELECT s.prd_nm, s.prd_cost, s.prd_line, s.prd_start_dt
+                            EXCEPT
+                            SELECT t.prd_nm, t.prd_cost, t.prd_line, t.prd_start_dt
+                )
+            THEN UPDATE SET
+                t.is_current = 0
+                t.valid_to = DATEADD(SECOND, -1, s.load_date);
 
-		-- Transform and load bronze.erp_px_cat_g1v2 to silver.erp_px_cat_g1v2
-		SET @start_time = GETDATE()
-		PRINT '>> Trucating Table: silver.erp_px_cat_g1v2'
-		TRUNCATE TABLE silver.erp_px_cat_g1v2
+            SET @changed_row = @@ROWCOUNT
+            PRINT CONCAT('Changed: ', @changed_row, ' Rows')
 
-		PRINT '>> Inserting Data Into Table: silver.erp_px_cat_g1v2'
-		INSERT INTO silver.erp_px_cat_g1v2 (
-			id, cat, subcat, maintenance
-		)
+            PRINT '----------------------------------------------'
+            PRINT 'Start insert new data into silver.crm_prd_info'
+            PRINT '----------------------------------------------'
+            
+            -- Start insert data into silver layer table
+            INSERT INTO silver.crm_prd_info (
+                prd_id, cat_id, prd_key, prd_nm, prd_cost, prd_line, prd_start_dt, load_date, source_file, valid_from, valid_to, is_current
+            )
+            SELECT
+                s.prd_id, s.cat_id, s.prd_key, s.prd_nm, s.prd_cost, s.prd_start_dt, s.load_date, s.source_file, s.load_date, NULL, 1
+            FROM #sub1 AS s
+            LEFT JOIN silver.crm_prd_info AS t
+                ON s.prd_key = t.prd_key AND t.is_current = 1
+            WHERE t.prd_key IS NULL AND s.prd_id IS NOT NULL AND s.prd_key IS NOT NULL AND s.rn = 1
 
-		SELECT
-			id,
-			cat,
-			subcat,
-			maintenance
-		FROM bronze.erp_px_cat_g1v2
+            SET @silver_inserted = @@ROWCOUNT
+            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #sub1 WHERE rn != 1 AND prd_id IS NOT NULL AND prd_key IS NOT NULL)
+            SET @quarantine_row = (SELECT COUNT(*) FROM #sub1 WHERE prd_id IS NULL OR prd_key IS NULL)
 
-		SET @end_time = GETDATE()
-		SET @whole_end_time = GETDATE()
-		PRINT '>> Load Duration: ' + CAST(DATEDIFF(second, @start_time, @end_time) AS NVARCHAR) + ' seconds'
-		PRINT '------------------------'
+            PRINT CONCAT('Inserted: ', @silver_inserted, ' Rows')
+            PRINT CONCAT(@bronze_row, ' = ', @silver_inserted + @dupplicate_dropped + @quarantine_row + @unchange_skipped)
 
-		PRINT '================================='
-		PRINT 'Loading Silver Layer is Completed'
-		PRINT '	- Whole Process Duration: ' + CAST(DATEDIFF(second, @whole_start_time, @whole_end_time) AS NVARCHAR) + ' second'
-		PRINT '================================='
+            -- Calculate prd_end_dt
+            DROP TABLE IF EXISTS #sub2
 
-	END TRY
-	BEGIN CATCH
-		PRINT '========================================='
-		PRINT 'ERROR OCCURED DURING LOADING SILVER LAYER'
-		PRINT 'Error Message' + ERROR_MESSAGE();
-		PRINT 'Error Number' + CAST(ERROR_NUMBER() AS NVARCHAR)
-		PRINT 'Error State' + CAST(ERROR_STATE() AS NVARCHAR)
-		PRINT '========================================='
-	END CATCH
+            SELECT
+                prd_id, prd_key, prd_start_dt,
+                LEAD(prd_start_dt) OVER(PARTITION BY prd_id, prd_key ORDER BY load_date) AS new_end_dt
+            INTO #sub2
+            FROM silver.crm_prd_info
+
+            MERGE INTO silver.crm_prd_info AS t
+            USING (SELECT * FROM #sub2)
+                ON prd_key = prd_key AND prd_id = prd_id AND prd_start_dt = prd_start_dt
+            WHEN MATCHED AND t.is_current = 1 
+                AND ISNULL(t.prd_end_dt, '9999-01-01') != ISNULL(s.new_end_dt, '9999-01-01')
+            THEN UPDATE SET 
+                t.prd_end_dt = DATEADD(DAY, -1, s.new_end_dt)
+            
+            -- Set new last_load to watermark
+            UPDATE etl.watermark SET 
+                last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+            WHERE table_name = 'crm_prd_info'
+
+            -- Insert dq_result
+            INSERT INTO etl.dq_results (table_name, bronze_row, silver_inserted, quarantine_rows, dupplicates_dropped, unchanged_skip, status)
+            VALUES (
+                'crm_prd_info',
+                @bronze_row, 
+                @silver_inserted, 
+                @quarantine_row, 
+                @dupplicate_dropped, 
+                @unchange_skipped, 
+                CASE WHEN @bronze_row = @silver_inserted + @quarantine_row + @dupplicate_dropped + @unchange_skipped THEN 'Pass' ELSE 'Fail' END
+            )
+
+            -- Insert data into quarantine table
+            INSERT INTO quarantine.crm_prd_info (
+                prd_id, prd_key, prd_nm, prd_cost, prd_line,
+                prd_start_dt, load_date, source_file
+            )
+            SELECT
+                prd_id, prd_key, prd_nm, prd_cost, prd_line, prd_start_dt, load_date, source_file,
+                CASE
+                    WHEN prd_id IS NULL THEN 'prd_id is null' 
+                    WHEN prd_key IS NULL THEN 'prd_key is null'
+                END AS dq_reason
+            FROM bronze.crm_prd_info
+            WHERE prd_id IS NULL 
+                OR prd_key IS NULL
+
+            SET @end_time = GETDATE()
+
+            PRINT CONCAT('Use: ', DATEDIFF(SECOND, @start_time, @end_time) , ' Seconds')
+        COMMIT TRANSACTION 
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
+            PRINT '================================='
+            PRINT 'ERROR DURING LOADING SILVER LAYER'
+            PRINT 'Error Message: ' + ERROR_MESSAGE()
+            PRINT 'ERROR Number: ' + CAST(ERROR_NUMBER() AS NVARCHAR)
+            PRINT 'ERROR Line: ' + CAST(ERROR_LINE() AS NVARCHAR)
+            PRINT '================================='
+        ;THROW
+    END CATCH
 END
