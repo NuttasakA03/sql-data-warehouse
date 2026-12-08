@@ -10,7 +10,6 @@ CREATE TABLE quarantine.crm_cust_info (
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
 
 CREATE TABLE quarantine.crm_prd_info (
     prd_id BIGINT,
@@ -24,7 +23,6 @@ CREATE TABLE quarantine.crm_prd_info (
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
 
 CREATE TABLE quarantine.crm_sales_details (
     sls_ord_num NVARCHAR(50),
@@ -40,7 +38,7 @@ CREATE TABLE quarantine.crm_sales_details (
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
+
 
 CREATE TABLE quarantine.erp_cust_az12(
     cid NVARCHAR(50),
@@ -50,7 +48,7 @@ CREATE TABLE quarantine.erp_cust_az12(
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
+
 
 
 CREATE TABLE quarantine.erp_loc_a101 (
@@ -60,7 +58,7 @@ CREATE TABLE quarantine.erp_loc_a101 (
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
+
 
 CREATE TABLE quarantine.erp_px_cat_g1v2 (
     id NVARCHAR(50),
@@ -71,4 +69,4 @@ CREATE TABLE quarantine.erp_px_cat_g1v2 (
     source_file NVARCHAR(200),
     dq_reason NVARCHAR(100)
 )
-GO
+

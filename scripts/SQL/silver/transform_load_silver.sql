@@ -35,7 +35,7 @@ BEGIN
             SET @last_load = COALESCE((SELECT last_load FROM etl.watermark WHERE table_name = 'crm_cust_info'), '1900-01-01')
             SET @bronze_row = (SELECT COUNT(*) FROM bronze.crm_cust_info WHERE load_date > @last_load)
 
-            DROP TABLE IF EXISTS #sub1
+            DROP TABLE IF EXISTS #cust_sub1
 
             -- Start Cleaning Data and Add a rank for it 
             SELECT 
@@ -52,7 +52,7 @@ BEGIN
               END AS cst_gndr,
               cst_create_date, load_date,
               ROW_NUMBER() OVER(PARTITION BY cst_key ORDER BY load_date DESC) AS rn
-            INTO #sub1 
+            INTO #cust_sub1 
             FROM bronze.crm_cust_info
             WHERE load_date > @last_load 
             
@@ -64,7 +64,7 @@ BEGIN
             SET @unchange_skipped = (
                 SELECT 
                     COUNT(*)
-                FROM #sub1 AS s
+                FROM #cust_sub1 AS s
                 JOIN silver.crm_cust_info AS t
                     ON t.cst_key = s.cst_key 
                     AND t.is_current = 1
@@ -76,7 +76,7 @@ BEGIN
 
             -- Add a valid_to and change a is_current for old data
             MERGE INTO silver.crm_cust_info AS t
-            USING (SELECT * FROM #sub1 WHERE rn = 1 AND cst_id IS NOT NULL AND cst_key IS NOT NULL) AS s
+            USING (SELECT * FROM #cust_sub1 WHERE rn = 1 AND cst_id IS NOT NULL AND cst_key IS NOT NULL) AS s
               ON t.cst_key = s.cst_key
             WHEN MATCHED AND t.is_current = 1
               AND EXISTS (
@@ -99,22 +99,22 @@ BEGIN
               cst_id, cst_key, cst_firstname, cst_lastname, cst_marital_status, cst_gndr, cst_create_date, valid_from, valid_to, is_current
             )
             SELECT s.cst_id, s.cst_key, s.cst_firstname, s.cst_lastname, s.cst_marital_status, s.cst_gndr, s.cst_create_date, s.load_date, NULL, 1
-            FROM #sub1 AS s
+            FROM #cust_sub1 AS s
             LEFT JOIN silver.crm_cust_info AS t
                 ON t.cst_key = s.cst_key 
                 AND t.is_current = 1
             WHERE t.cst_key IS NULL AND s.rn = 1 AND s.cst_id IS NOT NULL AND s.cst_key IS NOT NULL
 
             SET @silver_inserted = @@ROWCOUNT
-            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #sub1 WHERE rn != 1 AND cst_key IS NOT NULL AND cst_id IS NOT NULL)
-            SET @quarantine_row = (SELECT COUNT(*) FROM #sub1 WHERE cst_id IS NULL OR cst_key IS NULL)
+            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #cust_sub1 WHERE rn != 1 AND cst_key IS NOT NULL AND cst_id IS NOT NULL)
+            SET @quarantine_row = (SELECT COUNT(*) FROM #cust_sub1 WHERE cst_id IS NULL OR cst_key IS NULL)
 
             PRINT CONCAT('Inserted: ', @silver_inserted, ' Rows')
             PRINT CONCAT(@bronze_row, ' = ', @silver_inserted + @dupplicate_dropped + @quarantine_row + @unchange_skipped)
 
             -- Update watermark so next times it don't inserted data that it already have
             UPDATE etl.watermark SET
-                last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+                last_load = COALESCE((SELECT MAX(load_date) FROM #cust_sub1), last_load)
             WHERE table_name = 'crm_cust_info'
 
             -- Insert a result check into dq_results which bronze_row should = to += all_rows except bronze 
@@ -165,7 +165,7 @@ BEGIN
             SET @start_time = GETDATE()
             SET @bronze_row = (SELECT COUNT(*) FROM bronze.crm_prd_info WHERE load_date > @last_load)
 
-            DROP TABLE IF EXISTS #sub1
+            DROP TABLE IF EXISTS #prd_sub1
             
             -- Start cleaning data 
             SELECT
@@ -184,23 +184,23 @@ BEGIN
                 TRY_CAST(prd_start_dt AS DATE) AS prd_start_dt,
                 load_date,
                 source_file
-            INTO #sub1
+            INTO #prd_sub1
             FROM bronze.crm_prd_info
             WHERE load_date > @last_load
             
-            DROP TABLE IF EXISTS #sub2
+            DROP TABLE IF EXISTS #prd_sub2
 
             SELECT
                 prd_id, cat_id, prd_key, prd_nm, prd_cost, prd_line, prd_start_dt, load_date, source_file,
                 ROW_NUMBER() OVER(PARTITION BY prd_key, prd_start_dt ORDER BY load_date DESC) AS rn
-            INTO #sub2
-            FROM #sub1
+            INTO #prd_sub2
+            FROM #prd_sub1
 
             -- Count unchange_row
             SET @unchange_skipped = (
                 SELECT 
                     COUNT(*)
-                FROM #sub2 AS s
+                FROM #prd_sub2 AS s
                 JOIN silver.crm_prd_info AS t
                     ON t.prd_key = s.prd_key 
                     AND t.prd_start_dt = s.prd_start_dt
@@ -219,7 +219,7 @@ BEGIN
             )
             SELECT
                 s.prd_id, s.cat_id, s.prd_key, s.prd_nm, s.prd_cost, s.prd_line, s.prd_start_dt, 1
-            FROM #sub2 AS s
+            FROM #prd_sub2 AS s
             LEFT JOIN silver.crm_prd_info AS t
                 ON s.prd_key = t.prd_key 
                 AND s.prd_start_dt = t.prd_start_dt 
@@ -231,23 +231,23 @@ BEGIN
                 AND s.prd_start_dt <= GETDATE()
 
             SET @silver_inserted = @@ROWCOUNT
-            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #sub2 WHERE rn != 1 AND prd_id IS NOT NULL AND prd_key IS NOT NULL AND prd_start_dt IS NOT NULL AND prd_start_dt < GETDATE())
-            SET @quarantine_row = (SELECT COUNT(*) FROM #sub2 WHERE prd_id IS NULL OR prd_key IS NULL OR prd_start_dt IS NULL OR prd_start_dt > GETDATE())
+            SET @dupplicate_dropped = (SELECT COUNT(*) FROM #prd_sub2 WHERE rn != 1 AND prd_id IS NOT NULL AND prd_key IS NOT NULL AND prd_start_dt IS NOT NULL AND prd_start_dt < GETDATE())
+            SET @quarantine_row = (SELECT COUNT(*) FROM #prd_sub2 WHERE prd_id IS NULL OR prd_key IS NULL OR prd_start_dt IS NULL OR prd_start_dt > GETDATE())
 
             PRINT '----------------------'
             PRINT CONCAT('Inserted: ', @silver_inserted, ' Rows')
 
             -- Calculate prd_end_dt
-            DROP TABLE IF EXISTS #sub3
+            DROP TABLE IF EXISTS #prd_sub3
 
             SELECT
                 prd_id, prd_key, prd_start_dt,
                 LEAD(prd_start_dt) OVER(PARTITION BY prd_key ORDER BY prd_start_dt) AS new_end_dt
-            INTO #sub3
+            INTO #prd_sub3
             FROM silver.crm_prd_info
 
             MERGE INTO silver.crm_prd_info AS t
-            USING (SELECT * FROM #sub3) AS s
+            USING (SELECT * FROM #prd_sub3) AS s
                 ON t.prd_key = s.prd_key AND t.prd_id = s.prd_id AND t.prd_start_dt = s.prd_start_dt
             WHEN MATCHED 
                 AND ISNULL(t.prd_end_dt, '9999-01-01') != ISNULL(DATEADD(DAY, -1, s.new_end_dt), '9999-01-01')
@@ -263,7 +263,7 @@ BEGIN
 
             -- Set new last_load to watermark
             UPDATE etl.watermark SET 
-                last_load = COALESCE((SELECT MAX(load_date) FROM #sub2), last_load)
+                last_load = COALESCE((SELECT MAX(load_date) FROM #prd_sub2), last_load)
             WHERE table_name = 'crm_prd_info'
 
             -- Insert dq_result
@@ -291,7 +291,7 @@ BEGIN
                     WHEN prd_start_dt IS NULL THEN 'prd_start_dt is null'
                     WHEN prd_start_dt > GETDATE() THEN 'start date is in future'
                 END AS dq_reason
-            FROM #sub2
+            FROM #prd_sub2
             WHERE prd_id IS NULL 
                 OR prd_key IS NULL
                 OR prd_start_dt IS NULL 
@@ -320,7 +320,7 @@ BEGIN
             SET @bronze_row = (SELECT COUNT(*) FROM bronze.crm_sales_details WHERE load_date > @last_load)
 
             -- Start cleaning data
-            DROP TABLE IF EXISTS #sub1
+            DROP TABLE IF EXISTS #sales_sub1
             SELECT
                 sls_ord_num,
                 sls_prd_key,
@@ -357,7 +357,7 @@ BEGIN
                 load_date,
                 source_file,
                 ROW_NUMBER() OVER(PARTITION BY sls_ord_num, sls_prd_key, sls_cust_id ORDER BY load_date DESC) AS rn
-            INTO #sub1
+            INTO #sales_sub1
             FROM bronze.crm_sales_details
             WHERE load_date > @last_load
 
@@ -365,7 +365,7 @@ BEGIN
             SET @unchange_skipped = (
                 SELECT 
                     COUNT(*)
-                FROM #sub1 AS s
+                FROM #sales_sub1 AS s
                 JOIN silver.crm_sales_details AS t
                     ON s.sls_ord_num = t.sls_ord_num 
                     AND s.sls_prd_key = t.sls_prd_key
@@ -387,7 +387,7 @@ BEGIN
             MERGE INTO silver.crm_sales_details AS t
             USING (
                 SELECT * 
-                FROM #sub1 
+                FROM #sales_sub1 
                 WHERE rn = 1
                     AND sls_ord_num IS NOT NULL
                     AND sls_order_dt IS NOT NULL 
@@ -428,7 +428,7 @@ BEGIN
             SELECT
                 s.sls_ord_num, s.sls_prd_key, s.sls_cust_id, s.sls_order_dt, s.sls_ship_dt, s.sls_due_dt, s.sls_sales, s.sls_quantity, s.sls_price,
                 s.load_date, NULL, 1
-            FROM #sub1 AS s
+            FROM #sales_sub1 AS s
             LEFT JOIN silver.crm_sales_details AS t
                 ON s.sls_ord_num = t.sls_ord_num
                 AND s.sls_prd_key = t.sls_prd_key
@@ -451,7 +451,7 @@ BEGIN
             SET @dupplicate_dropped = (
                 SELECT 
                     COUNT(*) 
-                FROM #sub1 
+                FROM #sales_sub1 
                 WHERE rn != 1 
                     AND sls_ord_num IS NOT NULL 
                     AND sls_order_dt IS NOT NULL 
@@ -467,7 +467,7 @@ BEGIN
             SET @quarantine_row = (
                 SELECT 
                     COUNT(*) 
-                FROM #sub1 
+                FROM #sales_sub1 
                 WHERE sls_ord_num IS NULL 
                 OR sls_order_dt IS NULL 
                 OR sls_ship_dt IS NULL 
@@ -485,7 +485,7 @@ BEGIN
 
             -- Update watermark
             UPDATE etl.watermark SET
-                last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+                last_load = COALESCE((SELECT MAX(load_date) FROM #sales_sub1), last_load)
             WHERE table_name = 'crm_sales_details'
 
             -- insert dq_result
@@ -520,7 +520,7 @@ BEGIN
                     WHEN sls_ship_dt > GETDATE() THEN 'sls_ship_dt is future'
                     WHEN sls_due_dt > GETDATE() THEN 'sls_due_dt is future'
                 END AS dq_reason
-            FROM #sub1
+            FROM #sales_sub1
             WHERE sls_ord_num IS NULL 
                 OR sls_order_dt IS NULL 
                 OR sls_ship_dt IS NULL 
@@ -557,7 +557,7 @@ BEGIN
             PRINT 'Start Cleaning Data'
             PRINT '-------------------'
 
-            DROP TABLE IF EXISTS #sub1
+            DROP TABLE IF EXISTS #az12_sub1
 
             SELECT 
                 CASE 
@@ -575,22 +575,22 @@ BEGIN
                 END AS gen,
                 load_date,
                 source_file
-            INTO #sub1
+            INTO #az12_sub1
             FROM bronze.erp_cust_az12
             WHERE load_date > @last_load
 
-            DROP TABLE IF EXISTS #sub2
+            DROP TABLE IF EXISTS #az12_sub2
 
             SELECT 
                 cid, bdate, gen, load_date, source_file,
                 ROW_NUMBER() OVER(PARTITION BY cid ORDER BY load_date DESC) AS rn
-            INTO #sub2
-            FROM #sub1
+            INTO #az12_sub2
+            FROM #az12_sub1
 
             -- Count unchanged_row
             SET @unchange_skipped = (
                 SELECT COUNT(*)
-                FROM #sub2 AS s
+                FROM #az12_sub2 AS s
                 JOIN silver.erp_cust_az12 AS t
                     ON s.cid = t.cid
                 WHERE s.rn = 1
@@ -607,7 +607,7 @@ BEGIN
             PRINT '------------------------------------'
 
             MERGE INTO silver.erp_cust_az12 AS t
-            USING (SELECT * FROM #sub2 WHERE rn = 1 AND cid IS NOT NULL) AS s
+            USING (SELECT * FROM #az12_sub2 WHERE rn = 1 AND cid IS NOT NULL) AS s
                 ON t.cid = s.cid
             WHEN MATCHED AND t.is_current = 1
                 AND EXISTS (
@@ -630,7 +630,7 @@ BEGIN
             )
             SELECT 
                 s.cid, s.bdate, s.gen, s.load_date, NULL, 1
-            FROM #sub2 AS s
+            FROM #az12_sub2 AS s
             LEFT JOIN silver.erp_cust_az12 AS t
                 ON s.cid = t.cid
                 AND t.is_current = 1
@@ -641,13 +641,13 @@ BEGIN
             SET @silver_inserted = @@ROWCOUNT
             SET @dupplicate_dropped = (
                 SELECT COUNT(*)
-                FROM #sub2
+                FROM #az12_sub2
                 WHERE rn != 1 
                     AND cid IS NOT NULL
             )
             SET @quarantine_row = (
                 SELECT COUNT(*) 
-                FROM #sub2
+                FROM #az12_sub2
                 WHERE cid IS NULL
             )
             
@@ -657,7 +657,7 @@ BEGIN
 
             -- Update watermark
             UPDATE etl.watermark SET
-                last_load = COALESCE((SELECT MAX(load_date) FROM #sub2), last_load)
+                last_load = COALESCE((SELECT MAX(load_date) FROM #az12_sub2), last_load)
             WHERE table_name = 'erp_cust_az12'
 
             -- Insert dq_result
@@ -681,7 +681,7 @@ BEGIN
                 CASE
                     WHEN cid IS NULL THEN 'cid is null'
                 END AS dq_reason
-            FROM #sub2
+            FROM #az12_sub2
             WHERE cid IS NULL
 
             SET @end_time = GETDATE()
@@ -710,7 +710,7 @@ BEGIN
             PRINT 'Start Cleaning Data'
             PRINT '-------------------'
 
-            DROP TABLE IF EXISTS #sub1
+            DROP TABLE IF EXISTS #loc_sub1
 
             SELECT
                 REPLACE(cid, '-', '') AS cid,
@@ -723,14 +723,14 @@ BEGIN
                 load_date,
                 source_file,
                 ROW_NUMBER() OVER(PARTITION BY REPLACE(cid, '-', '') ORDER BY load_date DESC) AS rn
-            INTO #sub1
+            INTO #loc_sub1
             FROM bronze.erp_loc_a101
             WHERE load_date > @last_load
 
             -- Count unchange
             SET @unchange_skipped = (
                 SELECT COUNT(*)
-                FROM #sub1 AS s
+                FROM #loc_sub1 AS s
                 JOIN silver.erp_loc_a101 AS t
                     ON s.cid = t.cid
                 WHERE rn = 1
@@ -747,7 +747,7 @@ BEGIN
             PRINT '----------------------------------'
 
             MERGE INTO silver.erp_loc_a101 AS t
-            USING (SELECT * FROM #sub1 WHERE rn = 1 AND cid IS NOT NULL AND cntry != 'n/a') AS s
+            USING (SELECT * FROM #loc_sub1 WHERE rn = 1 AND cid IS NOT NULL AND cntry != 'n/a') AS s
                 ON s.cid = t.cid
             WHEN MATCHED AND t.is_current = 1
                 AND EXISTS (
@@ -769,7 +769,7 @@ BEGIN
             INSERT INTO silver.erp_loc_a101 (cid, cntry, valid_from, valid_to, is_current)
             SELECT
                 s.cid, s.cntry, s.load_date, NULL, 1
-            FROM #sub1 AS s
+            FROM #loc_sub1 AS s
             LEFT JOIN silver.erp_loc_a101 AS t
                 ON s.cid = t.cid
                 AND t.is_current = 1
@@ -781,14 +781,14 @@ BEGIN
             SET @silver_inserted = @@ROWCOUNT
             SET @dupplicate_dropped = (
                 SELECT COUNT(*)
-                FROM #sub1
+                FROM #loc_sub1
                 WHERE rn != 1
                     AND cid IS NOT NULL 
                     AND cntry != 'n/a'
             )
             SET @quarantine_row = (
                 SELECT COUNT(*)
-                FROM #sub1
+                FROM #loc_sub1
                 WHERE cid IS NULL
                     OR cntry = 'n/a'
             )
@@ -799,7 +799,7 @@ BEGIN
 
             -- Update WaterMark
             UPDATE etl.watermark SET
-                last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+                last_load = COALESCE((SELECT MAX(load_date) FROM #loc_sub1), last_load)
             WHERE table_name = 'erp_loc_a101'
 
             -- Insert dq_result
@@ -830,7 +830,7 @@ BEGIN
                     WHEN cid IS NULL THEN 'cid is null'
                     WHEN cntry = 'n/a' THEN 'cntry is null'
                 END AS dq_reason
-            FROM #sub1 
+            FROM #loc_sub1 
             WHERE cid IS NULL
                 OR cntry = 'n/a'
             SET @end_time = GETDATE()
@@ -853,19 +853,19 @@ BEGIN
         PRINT 'Start Cleaning Data'
         PRINT '-------------------'
         
-        DROP TABLE IF EXISTS #sub1
+        DROP TABLE IF EXISTS #px_sub1
 
         SELECT
             id, cat, subcat, maintenance, load_date, source_file,
             ROW_NUMBER() OVER(PARTITION BY id ORDER BY load_date DESC) AS rn
-        INTO #sub1
+        INTO #px_sub1
         FROM bronze.erp_px_cat_g1v2
         WHERE load_date > @last_load
 
         -- Cunt Unchanged
         SET @unchange_skipped = (
             SELECT COUNT(*)
-            FROM #sub1 AS s
+            FROM #px_sub1 AS s
             JOIN silver.erp_px_cat_g1v2 AS t
                 ON s.id = t.id
                 AND t.is_current = 1
@@ -883,7 +883,7 @@ BEGIN
         PRINT '----------------------------------'
 
         MERGE INTO silver.erp_px_cat_g1v2 AS t
-        USING (SELECT * FROM #sub1 WHERE rn = 1) AS s
+        USING (SELECT * FROM #px_sub1 WHERE rn = 1) AS s
             ON t.id = s.id
         WHEN MATCHED AND t.is_current = 1
             AND EXISTS (
@@ -908,7 +908,7 @@ BEGIN
         )
         SELECT
             s.id, s.cat, s.subcat, s.maintenance, s.load_date, NULL, 1
-        FROM #sub1 AS s
+        FROM #px_sub1 AS s
         LEFT JOIN silver.erp_px_cat_g1v2 AS t
             ON s.id = t.id
             AND t.is_current = 1
@@ -919,13 +919,13 @@ BEGIN
         SET @silver_inserted = @@ROWCOUNT
         SET @dupplicate_dropped = (
             SELECT COUNT(*)
-            FROM #sub1
+            FROM #px_sub1
             WHERE rn != 1
                 AND id IS NOT NULL
         )
         SET @quarantine_row = (
             SELECT COUNT(*) 
-            FROM #sub1
+            FROM #px_sub1
             WHERE id IS NULL
         )
 
@@ -935,7 +935,7 @@ BEGIN
         
         -- Update watermark
         UPDATE etl.watermark SET
-            last_load = COALESCE((SELECT MAX(load_date) FROM #sub1), last_load)
+            last_load = COALESCE((SELECT MAX(load_date) FROM #px_sub1), last_load)
         WHERE table_name = 'erp_px_cat_g1v2';
 
         -- Insert dq_result
@@ -957,7 +957,7 @@ BEGIN
         SELECT
             id, cat, subcat, maintenance, load_date, source_file,
             CASE WHEN id IS NULL THEN 'id is null' END AS dq_reason
-        FROM #sub1
+        FROM #px_sub1
         WHERE id IS NULL;
 
         SET @end_time = GETDATE()
