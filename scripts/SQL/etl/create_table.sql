@@ -10,12 +10,14 @@ CREATE TABLE etl.load_log (
 GO
 
 CREATE TABLE etl.dq_results (
-  tabble_name NVARCHAR(500) PRIMARY KEY,
-  bronze_row BIGINT,
-  silver_inserted BIGINT,
-  quarantine_rows BIGINT,
-  duplicates_dropped BIGINT,
-  unchanged_skip BIGINT,
-  status NVARCHAR(10)
+    id INT IDENTITY PRIMARY KEY,
+    table_name NVARCHAR(500),
+    bronze_row BIGINT,
+    silver_inserted BIGINT,
+    quarantine_rows BIGINT,
+    duplicates_dropped BIGINT,
+    unchanged_skip BIGINT,
+    status NVARCHAR(10),
+    run_time DATETIME2 DEFAULT GETDATE()
 )
 GO
